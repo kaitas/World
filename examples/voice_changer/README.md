@@ -38,3 +38,24 @@ Recommended Reading
 - Real-time vocoder speed comparison: https://speakerdeck.com/vrstudiolab/fftraiburariwodui-xiang-tositashi-shi-jian-vocodernosu-du-bi-jiao-number-asj2021a
 - Engineering tips (Japanese): https://note.com/reality_eng/n/nb9cf59fd9825
 - Apple Accelerate in-place real FFT: https://developer.apple.com/documentation/accelerate/in-place-functions-for-1d-real-fft
+
+Understanding Stats and Auto‑Tune
+- Sample log
+  
+  [stats] RTF=1.00x, Lat≈1788.5ms (chunk=380ms, synthQ=1395.2ms, io=13.3ms, inQ=26.7ms, chunkLat=1715.0ms)
+  [auto] increase chunk_ms -> 390
+  [stats] RTF=1.00x, Lat≈1968.0ms (chunk=390ms, synthQ=1564.8ms, io=13.3ms, inQ=249.3ms, chunkLat=1704.7ms)
+  …
+  === Session Summary ===
+  time=66.7s, avgRTF=1.00x, avgLat=1226.4ms, maxLat=2283.9ms, avgBacklog=985.6ms, maxBacklog=1870.6ms, cap=2000ms, drops=172, overcap=172
+  評価: 遅延大（要改善）
+
+- Fields
+  - RTF: real‑time factor (>=1.1 preferred). Lat: estimated latency.
+  - chunk: analysis chunk size; synthQ: synthesis backlog; io: I/O delay; inQ: input FIFO; chunkLat: queueing latency per chunk.
+  - auto lines show auto‑tune adjustments of chunk_ms/cap_ms.
+  - Session Summary aggregates averages/max and prints a verdict with tips.
+
+- Interpreting the example
+  - RTF≈1.00 and Lat≈1–2 s → stable but high latency (not ideal for conversational feedback).
+  - To improve: raise chunk_ms to reduce underruns, or lower analysis load (longer frame period, smaller fft, lower fs). If latency is too high, reduce chunk_ms gradually after RTF margin improves.

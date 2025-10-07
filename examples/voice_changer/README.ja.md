@@ -43,3 +43,24 @@
 - 実時間ボコーダの速度比較: https://speakerdeck.com/vrstudiolab/fftraiburariwodui-xiang-tositashi-shi-jian-vocodernosu-du-bi-jiao-number-asj2021a
 - 実装TIPS（日本語）: https://note.com/reality_eng/n/nb9cf59fd9825
 - Apple Accelerate in-place 1D real FFT: https://developer.apple.com/documentation/accelerate/in-place-functions-for-1d-real-fft
+
+統計の読み方とオート調整
+- 出力例
+  
+  [stats] RTF=1.00x, Lat≈1788.5ms (chunk=380ms, synthQ=1395.2ms, io=13.3ms, inQ=26.7ms, chunkLat=1715.0ms)
+  [auto] increase chunk_ms -> 390
+  [stats] RTF=1.00x, Lat≈1968.0ms (chunk=390ms, synthQ=1564.8ms, io=13.3ms, inQ=249.3ms, chunkLat=1704.7ms)
+  …
+  === Session Summary ===
+  time=66.7s, avgRTF=1.00x, avgLat=1226.4ms, maxLat=2283.9ms, avgBacklog=985.6ms, maxBacklog=1870.6ms, cap=2000ms, drops=172, overcap=172
+  評価: 遅延大（要改善）
+
+- 各項目
+  - RTF: 実時間率（1.1以上が目安）。Lat: 推定レイテンシ。
+  - chunk: 解析チャンク、synthQ: 合成待ち、io: I/O 遅延、inQ: 入力FIFO、chunkLat: チャンクのキュー遅延。
+  - auto 行は `chunk_ms`/`cap_ms` を自動調整したログ。
+  - Session Summary は平均/最大指標と簡易評価・提案を出力します。
+
+- 解釈の例
+  - RTF≈1.00 かつ Lat≈1–2 秒 → 安定はしているが遅延が大きい（会話用途には不向き）。
+  - 改善: まず `chunk_ms` を上げてドロップを抑制→RTFに余裕が出たら徐々に `chunk_ms` を下げる／解析負荷を下げる（frame_period長め、fft小さめ、fsを下げる）。
