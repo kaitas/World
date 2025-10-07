@@ -1,0 +1,295 @@
+// A minimal PortAudio-based live voice changer example for macOS.
+// - Captures mic input, analyzes in a worker thread using WORLD,
+//   modifies F0/formants, and streams synthesized audio in real time.
+// - This is a simplified sample for demonstration; not hard real-time safe.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <portaudio.h>
+
+#include "world/cheaptrick.h"
+#include "world/d4c.h"
+#include "world/dio.h"
+#include "world/harvest.h"
+#include "world/matlabfunctions.h"
+#include "world/synthesisrealtime.h"
+
+struct Chunk {
+  int fs;
+  int f0_length;
+  int fft_size;
+  double** spectrogram;    // [f0_length][fft_size/2+1]
+  double** aperiodicity;  // [f0_length][fft_size/2+1]
+  std::vector<double> f0; // length f0_length
+};
+
+struct AppState {
+  // Audio & synthesis
+  int fs = 48000;
+  int frames_per_buffer = 64;   // Will match PortAudio buffer size
+  double frame_period_ms = 5.0; // WORLD frame period [ms]
+  int fft_size = 0;             // Determined from fs and options
+  WorldSynthesizer synth{};
+
+  // Parameters
+  double pitch_ratio = 1.0;     // F0 multiplier
+  double formant_ratio = 1.0;   // Spectral warp ratio
+
+  // Worker coordination
+  std::deque<float> input_fifo; // mic input (mono float)
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::atomic<bool> running{true};
+  std::thread worker;
+
+  // For freeing chunks after consumed by synthesizer
+  std::mutex chunks_mtx;
+  struct OwnedChunk { long id; Chunk data; };
+  std::deque<OwnedChunk> pending_chunks; // in order of AddParameters
+  std::atomic<long> next_chunk_id{0};
+};
+
+static void free_chunk(Chunk& c) {
+  if (c.spectrogram) {
+    for (int i = 0; i < c.f0_length; ++i) delete[] c.spectrogram[i];
+    delete[] c.spectrogram;
+    c.spectrogram = nullptr;
+  }
+  if (c.aperiodicity) {
+    for (int i = 0; i < c.f0_length; ++i) delete[] c.aperiodicity[i];
+    delete[] c.aperiodicity;
+    c.aperiodicity = nullptr;
+  }
+}
+
+// Simple spectral warp similar to test/ParameterModification
+static void apply_formant_warp(Chunk& chunk, double ratio) {
+  if (ratio == 1.0) return;
+  const int fft_size = chunk.fft_size;
+  const int fs = chunk.fs;
+  const int len = chunk.f0_length;
+  std::vector<double> freq_axis1(fft_size);
+  std::vector<double> freq_axis2(fft_size);
+  std::vector<double> spectrum1(fft_size);
+  std::vector<double> spectrum2(fft_size);
+  for (int i = 0; i <= fft_size / 2; ++i) {
+    freq_axis1[i] = ratio * i / fft_size * fs;
+    freq_axis2[i] = static_cast<double>(i) / fft_size * fs;
+  }
+  for (int i = 0; i < len; ++i) {
+    for (int j = 0; j <= fft_size / 2; ++j) spectrum1[j] = log(chunk.spectrogram[i][j]);
+    interp1(freq_axis1.data(), spectrum1.data(), fft_size / 2 + 1,
+            freq_axis2.data(), fft_size / 2 + 1, spectrum2.data());
+    for (int j = 0; j <= fft_size / 2; ++j) chunk.spectrogram[i][j] = exp(spectrum2[j]);
+    if (ratio >= 1.0) continue;
+    for (int j = static_cast<int>(fft_size / 2.0 * ratio); j <= fft_size / 2; ++j)
+      chunk.spectrogram[i][j] = chunk.spectrogram[i][static_cast<int>(fft_size / 2.0 * ratio) - 1];
+  }
+}
+
+static Chunk analyze_block(const double* x, int x_length, int fs, double frame_period_ms) {
+  Chunk out{};
+  out.fs = fs;
+
+  // Harvest F0
+  HarvestOption hopt{};
+  InitializeHarvestOption(&hopt);
+  hopt.frame_period = frame_period_ms;
+  hopt.f0_floor = 40.0;
+
+  int f0_length = GetSamplesForHarvest(fs, x_length, frame_period_ms);
+  out.f0.assign(f0_length, 0.0);
+  std::vector<double> t(f0_length);
+  Harvest(x, x_length, fs, &hopt, t.data(), out.f0.data());
+
+  // CheapTrick (spectral envelope)
+  CheapTrickOption copt{};
+  InitializeCheapTrickOption(fs, &copt);
+  copt.f0_floor = 71.0;
+  copt.fft_size = GetFFTSizeForCheapTrick(fs, &copt);
+  out.fft_size = GetFFTSizeForCheapTrick(fs, &copt);
+
+  out.spectrogram = new double*[f0_length];
+  for (int i = 0; i < f0_length; ++i) out.spectrogram[i] = new double[out.fft_size / 2 + 1];
+  CheapTrick(x, x_length, fs, t.data(), out.f0.data(), f0_length, &copt, out.spectrogram);
+
+  // D4C (aperiodicity)
+  D4COption dopt{};
+  InitializeD4COption(&dopt);
+  dopt.threshold = 0.85;
+  out.aperiodicity = new double*[f0_length];
+  for (int i = 0; i < f0_length; ++i) out.aperiodicity[i] = new double[out.fft_size / 2 + 1];
+  D4C(x, x_length, fs, t.data(), out.f0.data(), f0_length, out.fft_size, &dopt, out.aperiodicity);
+
+  out.f0_length = f0_length;
+  return out;
+}
+
+static int pa_callback(const void* input, void* output,
+                       unsigned long frameCount,
+                       const PaStreamCallbackTimeInfo*,
+                       PaStreamCallbackFlags,
+                       void* userData) {
+  auto* app = reinterpret_cast<AppState*>(userData);
+
+  // Enqueue input
+  if (input) {
+    const float* in = reinterpret_cast<const float*>(input);
+    std::lock_guard<std::mutex> lk(app->mtx);
+    app->input_fifo.insert(app->input_fifo.end(), in, in + frameCount);
+  }
+  app->cv.notify_one();
+
+  float* out = reinterpret_cast<float*>(output);
+  unsigned long produced = 0;
+  while (produced < frameCount) {
+    if (Synthesis2(&app->synth) == 0) {
+      // No data: output silence for remaining frames
+      for (; produced < frameCount; ++produced) out[produced] = 0.0f;
+      break;
+    }
+    const int n = app->frames_per_buffer;
+    const int to_copy = static_cast<int>(std::min<unsigned long>(n, frameCount - produced));
+    for (int i = 0; i < to_copy; ++i) out[produced + i] = static_cast<float>(app->synth.buffer[i]);
+    produced += to_copy;
+
+    // Try to free consumed chunks (based on synth.current_pointer2)
+    {
+      std::lock_guard<std::mutex> gl(app->chunks_mtx);
+      while (!app->pending_chunks.empty()) {
+        long front_id = app->pending_chunks.front().id;
+        if (front_id < app->synth.current_pointer2) {
+          free_chunk(app->pending_chunks.front().data);
+          app->pending_chunks.pop_front();
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  return paContinue;
+}
+
+static void analysis_worker(AppState* app, int chunk_ms) {
+  const int chunk_samples = (app->fs * chunk_ms) / 1000;
+  std::vector<float> local;
+  local.reserve(chunk_samples * 2);
+  std::vector<double> x;
+  while (app->running.load()) {
+    {
+      std::unique_lock<std::mutex> lk(app->mtx);
+      app->cv.wait(lk, [&]{ return !app->running.load() || app->input_fifo.size() >= (size_t)chunk_samples; });
+      if (!app->running.load()) break;
+      const size_t n = std::min(app->input_fifo.size(), (size_t)chunk_samples);
+      local.assign(app->input_fifo.begin(), app->input_fifo.begin() + n);
+      app->input_fifo.erase(app->input_fifo.begin(), app->input_fifo.begin() + n);
+    }
+
+    // Convert to double
+    x.resize(local.size());
+    for (size_t i = 0; i < local.size(); ++i) x[i] = static_cast<double>(local[i]);
+
+    // Analyze
+    Chunk c = analyze_block(x.data(), static_cast<int>(x.size()), app->fs, app->frame_period_ms);
+
+    // Ensure fft_size consistent and synthesizer initialized accordingly
+    if (app->fft_size == 0) app->fft_size = c.fft_size;
+
+    // Modify parameters
+    for (int i = 0; i < c.f0_length; ++i) c.f0[i] *= app->pitch_ratio;
+    apply_formant_warp(c, app->formant_ratio);
+
+    // Add to synthesizer
+    if (c.fft_size != app->fft_size) {
+      // Skip chunk if fft_size changed unexpectedly
+      free_chunk(c);
+      continue;
+    }
+
+    if (!app->running.load()) { free_chunk(c); break; }
+
+    if (AddParameters(c.f0.data(), c.f0_length, c.spectrogram, c.aperiodicity, &app->synth) == 1) {
+      std::lock_guard<std::mutex> gl(app->chunks_mtx);
+      app->pending_chunks.push_back(AppState::OwnedChunk{app->next_chunk_id.fetch_add(1), std::move(c)});
+    } else {
+      // Queue full; drop (or retry) — here we drop to keep callback flowing.
+      free_chunk(c);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+}
+
+int main(int argc, char** argv) {
+  AppState app;
+
+  // Parse arguments: [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60]
+  int argi = 1;
+  if (argi < argc) app.pitch_ratio = std::atof(argv[argi++]);
+  if (argi < argc) app.formant_ratio = std::atof(argv[argi++]);
+  if (argi < argc) app.fs = std::atoi(argv[argi++]);
+  if (argi < argc) app.frames_per_buffer = std::atoi(argv[argi++]);
+  int chunk_ms = 60; if (argi < argc) chunk_ms = std::atoi(argv[argi++]);
+
+  // Initialize synth (fft_size computed lazily on first analysis, but we need a value now).
+  // Use typical default for 48kHz with q1 default; will be reconciled when analysis runs.
+  int tmp_fft_size;
+  {
+    CheapTrickOption copt{}; InitializeCheapTrickOption(app.fs, &copt);
+    tmp_fft_size = GetFFTSizeForCheapTrick(app.fs, &copt);
+  }
+  InitializeSynthesizer(app.fs, app.frame_period_ms, tmp_fft_size, app.frames_per_buffer, 100, &app.synth);
+
+  // Start PortAudio
+  PaError err = Pa_Initialize();
+  if (err != paNoError) { std::fprintf(stderr, "PortAudio init error: %s\n", Pa_GetErrorText(err)); return 1; }
+
+  PaStream* stream = nullptr;
+  PaStreamParameters inParams{}; inParams.device = Pa_GetDefaultInputDevice();
+  if (inParams.device == paNoDevice) { std::fprintf(stderr, "No default input device.\n"); return 1; }
+  inParams.channelCount = 1; inParams.sampleFormat = paFloat32; inParams.suggestedLatency = Pa_GetDeviceInfo(inParams.device)->defaultLowInputLatency; inParams.hostApiSpecificStreamInfo = nullptr;
+  PaStreamParameters outParams{}; outParams.device = Pa_GetDefaultOutputDevice();
+  if (outParams.device == paNoDevice) { std::fprintf(stderr, "No default output device.\n"); return 1; }
+  outParams.channelCount = 1; outParams.sampleFormat = paFloat32; outParams.suggestedLatency = Pa_GetDeviceInfo(outParams.device)->defaultLowOutputLatency; outParams.hostApiSpecificStreamInfo = nullptr;
+
+  err = Pa_OpenStream(&stream, &inParams, &outParams, app.fs, app.frames_per_buffer, paNoFlag, pa_callback, &app);
+  if (err != paNoError) { std::fprintf(stderr, "Pa_OpenStream error: %s\n", Pa_GetErrorText(err)); Pa_Terminate(); return 1; }
+
+  // Launch analysis thread
+  app.worker = std::thread(analysis_worker, &app, chunk_ms);
+
+  std::printf("Running voice changer... pitch=%.2f formant=%.2f fs=%d buffer=%d chunk=%dms\n",
+              app.pitch_ratio, app.formant_ratio, app.fs, app.frames_per_buffer, chunk_ms);
+  std::printf("Press ENTER to stop.\n");
+
+  err = Pa_StartStream(stream);
+  if (err != paNoError) { std::fprintf(stderr, "Pa_StartStream error: %s\n", Pa_GetErrorText(err)); }
+
+  (void)std::getchar();
+
+  app.running.store(false);
+  app.cv.notify_all();
+  if (app.worker.joinable()) app.worker.join();
+
+  Pa_StopStream(stream);
+  Pa_CloseStream(stream);
+  Pa_Terminate();
+
+  // Free any remaining chunks
+  {
+    std::lock_guard<std::mutex> gl(app.chunks_mtx);
+    while (!app.pending_chunks.empty()) {
+      free_chunk(app.pending_chunks.front().data);
+      app.pending_chunks.pop_front();
+    }
+  }
+
+  DestroySynthesizer(&app.synth);
+  return 0;
+}
