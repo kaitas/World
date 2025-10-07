@@ -57,6 +57,14 @@ struct AppState {
   struct OwnedChunk { long id; Chunk data; };
   std::deque<OwnedChunk> pending_chunks; // in order of AddParameters
   std::atomic<long> next_chunk_id{0};
+
+  // Live stats
+  std::atomic<uint64_t> out_samples{0};
+  std::atomic<long> synth_backlog_samples{0};
+  std::atomic<size_t> input_fifo_samples{0};
+  int chunk_ms_cfg = 60;
+  int chunk_samples_cfg = 0;
+  std::thread stats;
 };
 
 static void free_chunk(Chunk& c) {
@@ -147,6 +155,7 @@ static int pa_callback(const void* input, void* output,
     const float* in = reinterpret_cast<const float*>(input);
     std::lock_guard<std::mutex> lk(app->mtx);
     app->input_fifo.insert(app->input_fifo.end(), in, in + frameCount);
+    app->input_fifo_samples.store(app->input_fifo.size());
   }
   app->cv.notify_one();
 
@@ -177,11 +186,18 @@ static int pa_callback(const void* input, void* output,
       }
     }
   }
+  // Update stats after this callback
+  app->out_samples.fetch_add(produced, std::memory_order_relaxed);
+  long backlog = static_cast<long>(app->synth.last_location - app->synth.synthesized_sample);
+  if (backlog < 0) backlog = 0;
+  app->synth_backlog_samples.store(backlog, std::memory_order_relaxed);
   return paContinue;
 }
 
 static void analysis_worker(AppState* app, int chunk_ms) {
   const int chunk_samples = (app->fs * chunk_ms) / 1000;
+  app->chunk_ms_cfg = chunk_ms;
+  app->chunk_samples_cfg = chunk_samples;
   std::vector<float> local;
   local.reserve(chunk_samples * 2);
   std::vector<double> x;
@@ -229,6 +245,35 @@ static void analysis_worker(AppState* app, int chunk_ms) {
   }
 }
 
+static void stats_worker(AppState* app) {
+  using clock = std::chrono::steady_clock;
+  auto last = clock::now();
+  uint64_t prev_out = 0;
+  while (app->running.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    auto now = clock::now();
+    double dt = std::chrono::duration<double>(now - last).count();
+    last = now;
+
+    uint64_t out = app->out_samples.load(std::memory_order_relaxed);
+    uint64_t delta = out - prev_out; prev_out = out;
+    double rtf = (dt > 0.0) ? (static_cast<double>(delta) / dt) / static_cast<double>(app->fs) : 0.0;
+
+    size_t inq = app->input_fifo_samples.load(std::memory_order_relaxed);
+    long backlog = app->synth_backlog_samples.load(std::memory_order_relaxed);
+    double inq_ms = 1000.0 * static_cast<double>(inq) / static_cast<double>(app->fs);
+    double backlog_ms = 1000.0 * static_cast<double>(backlog) / static_cast<double>(app->fs);
+    double io_ms = 1000.0 * static_cast<double>(app->frames_per_buffer) / static_cast<double>(app->fs);
+
+    // Rough latency estimate: chunk + synth backlog + IO buffer
+    double est_latency_ms = static_cast<double>(app->chunk_ms_cfg) + backlog_ms + io_ms;
+
+    std::printf("[stats] RTF=%.2fx, Latency≈%.1fms (chunk=%dms, synthQ=%.1fms, io=%.1fms, inQ=%.1fms)\n",
+                rtf, est_latency_ms, app->chunk_ms_cfg, backlog_ms, io_ms, inq_ms);
+    std::fflush(stdout);
+  }
+}
+
 int main(int argc, char** argv) {
   AppState app;
 
@@ -266,6 +311,8 @@ int main(int argc, char** argv) {
 
   // Launch analysis thread
   app.worker = std::thread(analysis_worker, &app, chunk_ms);
+  // Launch stats thread
+  app.stats = std::thread(stats_worker, &app);
 
   std::printf("Running voice changer... pitch=%.2f formant=%.2f fs=%d buffer=%d chunk=%dms\n",
               app.pitch_ratio, app.formant_ratio, app.fs, app.frames_per_buffer, chunk_ms);
@@ -279,6 +326,7 @@ int main(int argc, char** argv) {
   app.running.store(false);
   app.cv.notify_all();
   if (app.worker.joinable()) app.worker.join();
+  if (app.stats.joinable()) app.stats.join();
 
   Pa_StopStream(stream);
   Pa_CloseStream(stream);
