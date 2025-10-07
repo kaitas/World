@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <termios.h>
+#include <unistd.h>
+#include <sys/select.h>
 
 #include <portaudio.h>
 
@@ -41,9 +44,9 @@ struct AppState {
   int fft_size = 0;             // Determined from fs and options
   WorldSynthesizer synth{};
 
-  // Parameters
-  double pitch_ratio = 1.0;     // F0 multiplier
-  double formant_ratio = 1.0;   // Spectral warp ratio
+  // Parameters (live adjustable)
+  std::atomic<double> pitch_ratio{1.0};     // F0 multiplier
+  std::atomic<double> formant_ratio{1.0};   // Spectral warp ratio
 
   // Worker coordination
   std::deque<float> input_fifo; // mic input (mono float)
@@ -54,7 +57,7 @@ struct AppState {
 
   // For freeing chunks after consumed by synthesizer
   std::mutex chunks_mtx;
-  struct OwnedChunk { long id; Chunk data; };
+  struct OwnedChunk { long id; Chunk data; std::chrono::steady_clock::time_point enq; };
   std::deque<OwnedChunk> pending_chunks; // in order of AddParameters
   std::atomic<long> next_chunk_id{0};
 
@@ -62,9 +65,12 @@ struct AppState {
   std::atomic<uint64_t> out_samples{0};
   std::atomic<long> synth_backlog_samples{0};
   std::atomic<size_t> input_fifo_samples{0};
+  std::atomic<double> device_io_ms{0.0};
+  std::atomic<double> last_chunk_latency_ms{0.0};
   int chunk_ms_cfg = 60;
   int chunk_samples_cfg = 0;
   std::thread stats;
+  std::thread ui;
 };
 
 static void free_chunk(Chunk& c) {
@@ -145,7 +151,7 @@ static Chunk analyze_block(const double* x, int x_length, int fs, double frame_p
 
 static int pa_callback(const void* input, void* output,
                        unsigned long frameCount,
-                       const PaStreamCallbackTimeInfo*,
+                       const PaStreamCallbackTimeInfo* timeInfo,
                        PaStreamCallbackFlags,
                        void* userData) {
   auto* app = reinterpret_cast<AppState*>(userData);
@@ -176,9 +182,13 @@ static int pa_callback(const void* input, void* output,
     {
       std::lock_guard<std::mutex> gl(app->chunks_mtx);
       while (!app->pending_chunks.empty()) {
-        long front_id = app->pending_chunks.front().id;
+        auto& front = app->pending_chunks.front();
+        long front_id = front.id;
         if (front_id < app->synth.current_pointer2) {
-          free_chunk(app->pending_chunks.front().data);
+          auto now = std::chrono::steady_clock::now();
+          double ms = std::chrono::duration<double, std::milli>(now - front.enq).count();
+          app->last_chunk_latency_ms.store(ms, std::memory_order_relaxed);
+          free_chunk(front.data);
           app->pending_chunks.pop_front();
         } else {
           break;
@@ -191,6 +201,10 @@ static int pa_callback(const void* input, void* output,
   long backlog = static_cast<long>(app->synth.last_location - app->synth.synthesized_sample);
   if (backlog < 0) backlog = 0;
   app->synth_backlog_samples.store(backlog, std::memory_order_relaxed);
+  if (timeInfo) {
+    double io_ms = (timeInfo->outputBufferDacTime - timeInfo->inputBufferAdcTime) * 1000.0;
+    if (io_ms > 0 && io_ms < 1000.0) app->device_io_ms.store(io_ms, std::memory_order_relaxed);
+  }
   return paContinue;
 }
 
@@ -211,9 +225,9 @@ static void analysis_worker(AppState* app, int chunk_ms) {
       app->input_fifo.erase(app->input_fifo.begin(), app->input_fifo.begin() + n);
     }
 
-    // Convert to double
-    x.resize(local.size());
-    for (size_t i = 0; i < local.size(); ++i) x[i] = static_cast<double>(local[i]);
+  // Convert to double
+  x.resize(local.size());
+  for (size_t i = 0; i < local.size(); ++i) x[i] = static_cast<double>(local[i]);
 
     // Analyze
     Chunk c = analyze_block(x.data(), static_cast<int>(x.size()), app->fs, app->frame_period_ms);
@@ -221,9 +235,11 @@ static void analysis_worker(AppState* app, int chunk_ms) {
     // Ensure fft_size consistent and synthesizer initialized accordingly
     if (app->fft_size == 0) app->fft_size = c.fft_size;
 
-    // Modify parameters
-    for (int i = 0; i < c.f0_length; ++i) c.f0[i] *= app->pitch_ratio;
-    apply_formant_warp(c, app->formant_ratio);
+    // Modify parameters (live adjustable)
+    double pr = app->pitch_ratio.load(std::memory_order_relaxed);
+    for (int i = 0; i < c.f0_length; ++i) c.f0[i] *= pr;
+    double fr = app->formant_ratio.load(std::memory_order_relaxed);
+    apply_formant_warp(c, fr);
 
     // Add to synthesizer
     if (c.fft_size != app->fft_size) {
@@ -236,7 +252,8 @@ static void analysis_worker(AppState* app, int chunk_ms) {
 
     if (AddParameters(c.f0.data(), c.f0_length, c.spectrogram, c.aperiodicity, &app->synth) == 1) {
       std::lock_guard<std::mutex> gl(app->chunks_mtx);
-      app->pending_chunks.push_back(AppState::OwnedChunk{app->next_chunk_id.fetch_add(1), std::move(c)});
+      AppState::OwnedChunk oc{app->next_chunk_id.fetch_add(1), std::move(c), std::chrono::steady_clock::now()};
+      app->pending_chunks.push_back(std::move(oc));
     } else {
       // Queue full; drop (or retry) — here we drop to keep callback flowing.
       free_chunk(c);
@@ -263,15 +280,55 @@ static void stats_worker(AppState* app) {
     long backlog = app->synth_backlog_samples.load(std::memory_order_relaxed);
     double inq_ms = 1000.0 * static_cast<double>(inq) / static_cast<double>(app->fs);
     double backlog_ms = 1000.0 * static_cast<double>(backlog) / static_cast<double>(app->fs);
-    double io_ms = 1000.0 * static_cast<double>(app->frames_per_buffer) / static_cast<double>(app->fs);
+    double io_ms = app->device_io_ms.load(std::memory_order_relaxed);
+    if (io_ms <= 0) io_ms = 1000.0 * static_cast<double>(app->frames_per_buffer) / static_cast<double>(app->fs);
 
     // Rough latency estimate: chunk + synth backlog + IO buffer
     double est_latency_ms = static_cast<double>(app->chunk_ms_cfg) + backlog_ms + io_ms;
 
-    std::printf("[stats] RTF=%.2fx, Latency≈%.1fms (chunk=%dms, synthQ=%.1fms, io=%.1fms, inQ=%.1fms)\n",
-                rtf, est_latency_ms, app->chunk_ms_cfg, backlog_ms, io_ms, inq_ms);
+    double chunk_lat = app->last_chunk_latency_ms.load(std::memory_order_relaxed);
+    std::printf("[stats] RTF=%.2fx, Lat≈%.1fms (chunk=%dms, synthQ=%.1fms, io=%.1fms, inQ=%.1fms, chunkLat=%.1fms)\n",
+                rtf, est_latency_ms, app->chunk_ms_cfg, backlog_ms, io_ms, inq_ms, chunk_lat);
     std::fflush(stdout);
   }
+}
+
+static void set_stdin_raw(bool enable) {
+  static struct termios oldt;
+  static bool saved = false;
+  if (enable) {
+    struct termios newt;
+    tcgetattr(STDIN_FILENO, &oldt);
+    newt = oldt;
+    newt.c_lflag &= ~(ICANON | ECHO);
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    saved = true;
+  } else if (saved) {
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+  }
+}
+
+static void ui_worker(AppState* app) {
+  set_stdin_raw(true);
+  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  r:reset\n");
+  while (app->running.load()) {
+    fd_set rfds; FD_ZERO(&rfds); FD_SET(STDIN_FILENO, &rfds);
+    struct timeval tv {1, 0};
+    int rv = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+    if (rv > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+      char ch;
+      if (read(STDIN_FILENO, &ch, 1) == 1) {
+        if (ch == 'q') { app->running.store(false); break; }
+        else if (ch == 'z') { double p=app->pitch_ratio.load(); p = std::max(0.5, p - 0.02); app->pitch_ratio.store(p); std::printf("[pitch] %.2f\n", p); }
+        else if (ch == 'x') { double p=app->pitch_ratio.load(); p = std::min(3.0, p + 0.02); app->pitch_ratio.store(p); std::printf("[pitch] %.2f\n", p); }
+        else if (ch == 'c') { double f=app->formant_ratio.load(); f = std::max(0.6, f - 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
+        else if (ch == 'v') { double f=app->formant_ratio.load(); f = std::min(1.6, f + 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
+        else if (ch == 'r') { app->pitch_ratio.store(1.0); app->formant_ratio.store(1.0); std::printf("[reset] pitch=1.00 formant=1.00\n"); }
+        std::fflush(stdout);
+      }
+    }
+  }
+  set_stdin_raw(false);
 }
 
 int main(int argc, char** argv) {
@@ -311,22 +368,24 @@ int main(int argc, char** argv) {
 
   // Launch analysis thread
   app.worker = std::thread(analysis_worker, &app, chunk_ms);
-  // Launch stats thread
+  // Launch stats / UI threads
   app.stats = std::thread(stats_worker, &app);
+  app.ui = std::thread(ui_worker, &app);
 
   std::printf("Running voice changer... pitch=%.2f formant=%.2f fs=%d buffer=%d chunk=%dms\n",
-              app.pitch_ratio, app.formant_ratio, app.fs, app.frames_per_buffer, chunk_ms);
-  std::printf("Press ENTER to stop.\n");
+              app.pitch_ratio.load(), app.formant_ratio.load(), app.fs, app.frames_per_buffer, chunk_ms);
 
   err = Pa_StartStream(stream);
   if (err != paNoError) { std::fprintf(stderr, "Pa_StartStream error: %s\n", Pa_GetErrorText(err)); }
 
-  (void)std::getchar();
+  // Wait until UI requests stop
+  while (app.running.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   app.running.store(false);
   app.cv.notify_all();
   if (app.worker.joinable()) app.worker.join();
   if (app.stats.joinable()) app.stats.join();
+  if (app.ui.joinable()) app.ui.join();
 
   Pa_StopStream(stream);
   Pa_CloseStream(stream);

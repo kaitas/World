@@ -1,6 +1,6 @@
 # Voice Changer (macOS, PortAudio)
 
-This example captures microphone input and performs WORLD-based analysis → optional pitch/formant modification → real‑time synthesis.
+This example captures microphone input and performs WORLD-based analysis → optional pitch/formant modification → real‑time synthesis. It also displays live real-time rate (RTF) and an estimated latency, and supports hotkeys to tune parameters while running.
 
 Requirements
 - macOS, Xcode Command Line Tools
@@ -14,11 +14,11 @@ Build
 
 Run
 - `./build/example_bin/voice_changer_live [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60]`
-- Example: `./build/example_bin/voice_changer_live 1.2 0.95 48000 64 60`
-- Press ENTER to stop.
+- Example: `./build/example_bin/voice_changer_live 1.35 1.15 48000 64 60`
+- Hotkeys: `q` quit, `z/x` pitch -/+, `c/v` formant -/+, `r` reset
+- Stats: prints `RTF` (real-time factor) and latency estimate each second
 
 Notes
-- This is a minimal demo (prototype) and not hard real‑time safe.
-- Internally uses `synthesisrealtime.h` (`WorldSynthesizer`) and a worker thread to analyze small chunks.
-- Latency is the sum of chunk size, analysis, and audio I/O buffering.
-
+- Prototype; not hard real‑time safe. Prefer headphones to avoid feedback.
+- Uses `synthesisrealtime.h` (`WorldSynthesizer`), with a worker thread for analysis and a callback thread for synthesis.
+- Latency estimate ~ `chunk_ms + synth backlog + I/O`. Device I/O time uses PortAudio time info when available.
