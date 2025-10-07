@@ -10,6 +10,7 @@ endif()
 
 if(PA_FOUND)
   add_executable(${DIRECTORY_LIB}_live live.cpp)
+  target_compile_features(${DIRECTORY_LIB}_live PRIVATE cxx_std_14)
   target_link_libraries(${DIRECTORY_LIB}_live PUBLIC world world_tool ${PA_LIBRARIES})
   target_include_directories(${DIRECTORY_LIB}_live PRIVATE ${PA_INCLUDE_DIRS})
   target_compile_options(${DIRECTORY_LIB}_live PRIVATE ${PA_CFLAGS_OTHER})
@@ -18,4 +19,3 @@ if(PA_FOUND)
 else()
   message(WARNING "PortAudio not found (pkg-config portaudio-2.0). Skipping voice_changer example. Install with: brew install portaudio")
 endif()
-

@@ -11,6 +11,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 
 #include <portaudio.h>
 
