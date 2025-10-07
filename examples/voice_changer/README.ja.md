@@ -27,7 +27,7 @@
 注意
 - ハウリング防止のため必ずヘッドホンを使用してください。
 - レイテンシは概算（`chunk_ms + 合成待ち + I/O`）。PortAudio の時刻情報が得られる場合は I/O 時間を反映します。
-- 内部で `synthesisrealtime.h` の `WorldSynthesizer` を使用し、解析用ワーカースレッドと合成コールバックで動作します。
+- 内部で `synthesisrealtime.h` の `WorldSynthesizer` と DIO（F0推定の既定）を使用し、解析用ワーカースレッドと合成コールバックで動作します。
 - 録音: `i`/`o` でON/OFF。終了時に `record_in.wav` / `record_out.wav` を保存します。
 - 遅延上限と終了時レポート: cap を `g/h` または引数で設定。`q` 終了時に平均RTF/遅延/バックログ、最大値、ドロップ回数などをまとめて表示し、簡単な評価と改善提案を出力します。
 - 既定値: 起動時は `bypass=ON`、男性→女性向けのプリセット（`pitch≈1.35`, `formant≈1.15`）。

@@ -25,6 +25,7 @@
 #include "world/d4c.h"
 #include "world/dio.h"
 #include "world/harvest.h"
+#include "world/stonemask.h"
 #include "world/matlabfunctions.h"
 #include "world/synthesisrealtime.h"
 
@@ -137,17 +138,22 @@ static void apply_formant_warp(Chunk& chunk, double ratio) {
 static Chunk analyze_block(const double* x, int x_length, int fs, double frame_period_ms) {
   Chunk out{};
   out.fs = fs;
+  // DIO F0 (default)
+  DioOption dopt{};
+  InitializeDioOption(&dopt);
+  dopt.frame_period = frame_period_ms;
+  dopt.f0_floor = 40.0;
+  dopt.speed = 2;           // downsample ratio (speed/performance trade-off)
+  dopt.allowed_range = 0.1; // reasonable default
 
-  // Harvest F0
-  HarvestOption hopt{};
-  InitializeHarvestOption(&hopt);
-  hopt.frame_period = frame_period_ms;
-  hopt.f0_floor = 40.0;
-
-  int f0_length = GetSamplesForHarvest(fs, x_length, frame_period_ms);
+  int f0_length = GetSamplesForDIO(fs, x_length, frame_period_ms);
   out.f0.assign(f0_length, 0.0);
   std::vector<double> t(f0_length);
-  Harvest(x, x_length, fs, &hopt, t.data(), out.f0.data());
+  std::vector<double> refined_f0(f0_length);
+  Dio(x, x_length, fs, &dopt, t.data(), out.f0.data());
+  // Refine with StoneMask for better accuracy
+  StoneMask(x, x_length, fs, t.data(), out.f0.data(), f0_length, refined_f0.data());
+  out.f0.swap(refined_f0);
 
   // CheapTrick (spectral envelope)
   CheapTrickOption copt{};
@@ -161,12 +167,12 @@ static Chunk analyze_block(const double* x, int x_length, int fs, double frame_p
   CheapTrick(x, x_length, fs, t.data(), out.f0.data(), f0_length, &copt, out.spectrogram);
 
   // D4C (aperiodicity)
-  D4COption dopt{};
-  InitializeD4COption(&dopt);
-  dopt.threshold = 0.85;
+  D4COption d4opt{};
+  InitializeD4COption(&d4opt);
+  d4opt.threshold = 0.85;
   out.aperiodicity = new double*[f0_length];
   for (int i = 0; i < f0_length; ++i) out.aperiodicity[i] = new double[out.fft_size / 2 + 1];
-  D4C(x, x_length, fs, t.data(), out.f0.data(), f0_length, out.fft_size, &dopt, out.aperiodicity);
+  D4C(x, x_length, fs, t.data(), out.f0.data(), f0_length, out.fft_size, &d4opt, out.aperiodicity);
 
   out.f0_length = f0_length;
   return out;

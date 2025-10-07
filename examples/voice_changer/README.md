@@ -21,7 +21,7 @@ Run
 
 Notes
 - Prototype; not hard real‑time safe. Prefer headphones to avoid feedback.
-- Uses `synthesisrealtime.h` (`WorldSynthesizer`), with a worker thread for analysis and a callback thread for synthesis.
+- Uses `synthesisrealtime.h` (`WorldSynthesizer`) and DIO (default) for F0; a worker thread performs analysis and a callback thread handles synthesis.
 - Latency estimate ~ `chunk_ms + synth backlog + I/O`. Device I/O time uses PortAudio time info when available.
 - Recording: toggled via `i`/`o`; files saved as `record_in.wav` / `record_out.wav` on exit.
 - Latency cap and exit report: set cap via `g/h` or arg. On quit (`q`), a session summary is printed (avg RTF/latency/backlog, max values, drops) with a short verdict and suggestions.
