@@ -80,6 +80,19 @@ struct AppState {
   std::vector<double> rec_out_buf;
   std::mutex rec_in_mtx;
   std::mutex rec_out_mtx;
+
+  // Latency cap (drop policy) and evaluation
+  std::atomic<int> latency_cap_ms{300};
+  std::atomic<uint64_t> dropped_chunks{0};
+  std::atomic<uint64_t> over_cap_events{0};
+  std::chrono::steady_clock::time_point start_time{std::chrono::steady_clock::now()};
+  std::mutex agg_mtx;
+  double agg_sum_rtf{0.0};
+  double agg_sum_latency{0.0};
+  double agg_max_latency{0.0};
+  double agg_sum_backlog{0.0};
+  double agg_max_backlog{0.0};
+  uint64_t agg_n{0};
 };
 
 static void free_chunk(Chunk& c) {
@@ -235,13 +248,21 @@ static int pa_callback(const void* input, void* output,
 }
 
 static void analysis_worker(AppState* app, int chunk_ms) {
-  const int chunk_samples = (app->fs * chunk_ms) / 1000;
+  int chunk_samples = (app->fs * chunk_ms) / 1000;
   app->chunk_ms_cfg = chunk_ms;
   app->chunk_samples_cfg = chunk_samples;
   std::vector<float> local;
   local.reserve(chunk_samples * 2);
   std::vector<double> x;
   while (app->running.load()) {
+    // Reflect runtime chunk_ms changes
+    int cur_ms = app->chunk_ms_cfg;
+    int desired_samples = (app->fs * cur_ms) / 1000;
+    if (desired_samples != chunk_samples) {
+      chunk_samples = desired_samples;
+      app->chunk_samples_cfg = chunk_samples;
+      local.reserve(chunk_samples * 2);
+    }
     {
       std::unique_lock<std::mutex> lk(app->mtx);
       app->cv.wait(lk, [&]{ return !app->running.load() || app->input_fifo.size() >= (size_t)chunk_samples; });
@@ -266,6 +287,19 @@ static void analysis_worker(AppState* app, int chunk_ms) {
     for (int i = 0; i < c.f0_length; ++i) c.f0[i] *= pr;
     double fr = app->formant_ratio.load(std::memory_order_relaxed);
     apply_formant_warp(c, fr);
+
+    // Latency cap: drop new chunk if backlog exceeds cap
+    long backlog_samples = app->synth_backlog_samples.load(std::memory_order_relaxed);
+    double backlog_ms = 1000.0 * static_cast<double>(backlog_samples) / static_cast<double>(app->fs);
+    int cap = app->latency_cap_ms.load(std::memory_order_relaxed);
+    if (backlog_ms > static_cast<double>(cap)) {
+      free_chunk(c);
+      app->dropped_chunks.fetch_add(1, std::memory_order_relaxed);
+      app->over_cap_events.fetch_add(1, std::memory_order_relaxed);
+      // brief backoff to let synth catch up
+      std::this_thread::sleep_for(std::chrono::milliseconds(app->frames_per_buffer * 1000 / app->fs));
+      continue;
+    }
 
     // Add to synthesizer
     if (c.fft_size != app->fft_size) {
@@ -316,6 +350,17 @@ static void stats_worker(AppState* app) {
     std::printf("[stats] RTF=%.2fx, Lat≈%.1fms (chunk=%dms, synthQ=%.1fms, io=%.1fms, inQ=%.1fms, chunkLat=%.1fms)\n",
                 rtf, est_latency_ms, app->chunk_ms_cfg, backlog_ms, io_ms, inq_ms, chunk_lat);
     std::fflush(stdout);
+
+    // Aggregate for final evaluation
+    {
+      std::lock_guard<std::mutex> lk(app->agg_mtx);
+      app->agg_sum_rtf += rtf;
+      app->agg_sum_latency += est_latency_ms;
+      app->agg_max_latency = std::max(app->agg_max_latency, est_latency_ms);
+      app->agg_sum_backlog += backlog_ms;
+      app->agg_max_backlog = std::max(app->agg_max_backlog, backlog_ms);
+      app->agg_n += 1;
+    }
   }
 }
 
@@ -336,7 +381,7 @@ static void set_stdin_raw(bool enable) {
 
 static void ui_worker(AppState* app) {
   set_stdin_raw(true);
-  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  n/m:chunk_ms -/+  b:bypass  i:rec_in  o:rec_out  r:reset\n");
+  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  n/m:chunk_ms -/+  g/h:cap -/+  b:bypass  i:rec_in  o:rec_out  r:reset\n");
   while (app->running.load()) {
     fd_set rfds; FD_ZERO(&rfds); FD_SET(STDIN_FILENO, &rfds);
     struct timeval tv {1, 0};
@@ -350,7 +395,9 @@ static void ui_worker(AppState* app) {
         else if (ch == 'c') { double f=app->formant_ratio.load(); f = std::max(0.6, f - 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
         else if (ch == 'v') { double f=app->formant_ratio.load(); f = std::min(1.6, f + 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
         else if (ch == 'n') { int ms = std::max(20, app->chunk_ms_cfg - 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
-        else if (ch == 'm') { int ms = std::min(200, app->chunk_ms_cfg + 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
+        else if (ch == 'm') { int ms = std::min(400, app->chunk_ms_cfg + 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
+        else if (ch == 'g') { int cap = std::max(100, app->latency_cap_ms.load() - 100); app->latency_cap_ms.store(cap); std::printf("[cap_ms] %d\n", cap); }
+        else if (ch == 'h') { int cap = std::min(10000, app->latency_cap_ms.load() + 100); app->latency_cap_ms.store(cap); std::printf("[cap_ms] %d\n", cap); }
         else if (ch == 'b') { bool v=!app->bypass.load(); app->bypass.store(v); std::printf("[bypass] %s\n", v?"ON":"OFF"); }
         else if (ch == 'i') { bool v=!app->rec_in.load(); app->rec_in.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_in_mtx); app->rec_in_buf.reserve(app->fs * 120); } std::printf("[rec_in] %s\n", v?"ON":"OFF"); }
         else if (ch == 'o') { bool v=!app->rec_out.load(); app->rec_out.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_out_mtx); app->rec_out_buf.reserve(app->fs * 120); } std::printf("[rec_out] %s\n", v?"ON":"OFF"); }
@@ -372,6 +419,7 @@ int main(int argc, char** argv) {
   if (argi < argc) app.fs = std::atoi(argv[argi++]);
   if (argi < argc) app.frames_per_buffer = std::atoi(argv[argi++]);
   int chunk_ms = 60; if (argi < argc) chunk_ms = std::atoi(argv[argi++]);
+  if (argi < argc) app.latency_cap_ms = std::atoi(argv[argi++]);
 
   // Initialize synth (fft_size computed lazily on first analysis, but we need a value now).
   // Use typical default for 48kHz with q1 default; will be reconciled when analysis runs.
@@ -420,8 +468,8 @@ int main(int argc, char** argv) {
   app.stats = std::thread(stats_worker, &app);
   app.ui = std::thread(ui_worker, &app);
 
-  std::printf("Running voice changer... pitch=%.2f formant=%.2f fs=%d buffer=%d chunk=%dms\n",
-              app.pitch_ratio.load(), app.formant_ratio.load(), app.fs, app.frames_per_buffer, chunk_ms);
+  std::printf("Running voice changer... pitch=%.2f formant=%.2f fs=%d buffer=%d chunk=%dms cap=%dms\n",
+              app.pitch_ratio.load(), app.formant_ratio.load(), app.fs, app.frames_per_buffer, chunk_ms, app.latency_cap_ms.load());
 
   err = Pa_StartStream(stream);
   if (err != paNoError) { std::fprintf(stderr, "Pa_StartStream error: %s\n", Pa_GetErrorText(err)); }
@@ -461,5 +509,26 @@ int main(int argc, char** argv) {
   }
 
   DestroySynthesizer(&app.synth);
+  // Final evaluation
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - app.start_time).count();
+  double avg_rtf=0, avg_lat=0, max_lat=0, avg_back=0, max_back=0; uint64_t N=0, drops=0, overcap=0;
+  {
+    std::lock_guard<std::mutex> lk(app.agg_mtx);
+    N = app.agg_n; avg_rtf = (N? app.agg_sum_rtf/N : 0.0); avg_lat = (N? app.agg_sum_latency/N : 0.0);
+    avg_back = (N? app.agg_sum_backlog/N : 0.0); max_lat = app.agg_max_latency; max_back = app.agg_max_backlog;
+  }
+  drops = app.dropped_chunks.load(); overcap = app.over_cap_events.load();
+  std::printf("\n=== Session Summary ===\n");
+  std::printf("time=%.1fs, avgRTF=%.2fx, avgLat=%.1fms, maxLat=%.1fms, avgBacklog=%.1fms, maxBacklog=%.1fms, cap=%dms, drops=%llu, overcap=%llu\n",
+              sec, avg_rtf, avg_lat, max_lat, avg_back, max_back, app.latency_cap_ms.load(), (unsigned long long)drops, (unsigned long long)overcap);
+  const char* verdict;
+  if (avg_rtf >= 1.1 && avg_lat <= 200.0) verdict = "安定（会話可）";
+  else if (avg_rtf >= 1.0 && avg_lat <= 600.0) verdict = "遊び用途で許容";
+  else verdict = "遅延大（要改善）";
+  std::printf("評価: %s\n", verdict);
+  if (avg_rtf < 1.05) std::printf("提案: chunk_ms を増やす/解析を軽量化し、RTF≥1.1を確保。\n");
+  if (avg_lat > app.latency_cap_ms.load()) std::printf("提案: cap を下げるとドロップ増だが遅延上限を維持可能（現在 cap=%dms, drops=%llu）。\n",
+                                                     app.latency_cap_ms.load(), (unsigned long long)drops);
+  if (max_back > 500.0) std::printf("提案: frame_period を長めに/fft_size を小さくして解析負荷を下げる。\n");
   return 0;
 }
