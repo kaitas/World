@@ -2,6 +2,11 @@
 
 マイク入力を取り込み、WORLD で分析 → ピッチ/フォルマント操作 → リアルタイム合成を行うデモです。RTF（実時間率）と推定レイテンシを表示し、実行中にホットキーで調整できます。
 
+目的
+- リアルタイム・ボイスチェンジの体験と調整（男性→女性プリセットなど）
+- 遅延・安定性・音質のトレードオフ検証（chunk_ms / cap_ms / buffer）
+- DIO と Harvest の F0 推定の速度・安定性比較（side-by-side 実行）
+
 要件
 - macOS, Xcode Command Line Tools
 - Homebrew の PortAudio: `brew install portaudio`
