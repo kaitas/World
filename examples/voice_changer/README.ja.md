@@ -29,3 +29,15 @@
 - レイテンシは概算（`chunk_ms + 合成待ち + I/O`）。PortAudio の時刻情報が得られる場合は I/O 時間を反映します。
 - 内部で `synthesisrealtime.h` の `WorldSynthesizer` を使用し、解析用ワーカースレッドと合成コールバックで動作します。
 - 録音: `i`/`o` でON/OFF。終了時に `record_in.wav` / `record_out.wav` を保存します。
+
+もっと高速にしたい人へ（TIPS）
+- まずは `buffer` を 128、`chunk_ms` を 60–100 に上げてドロップを抑制。低遅延を狙う場合は `buffer=64`、`chunk_ms=40–60` で RTF≥1.0 を維持。
+- CoreAudio（AudioUnit）＋ Accelerate(vDSP) FFT の採用でオーバーヘッド削減。オーディオコールバック内の動的確保は避け、事前確保・再利用。
+- FFTプランの再利用、作業バッファのプーリング、App Nap 無効化なども有効。
+- 解析側の負荷を下げる（frame_period をやや長く、fft_size を小さく）/ フレーム並列化の検討。
+
+参考資料（読むべき資料）
+- WORLD 公式: https://www.isc.meiji.ac.jp/~mmorise/world/index.html
+- 実時間ボコーダの速度比較: https://speakerdeck.com/vrstudiolab/fftraiburariwodui-xiang-tositashi-shi-jian-vocodernosu-du-bi-jiao-number-asj2021a
+- 実装TIPS（日本語）: https://note.com/reality_eng/n/nb9cf59fd9825
+- Apple Accelerate in-place 1D real FFT: https://developer.apple.com/documentation/accelerate/in-place-functions-for-1d-real-fft

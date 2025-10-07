@@ -24,3 +24,15 @@ Notes
 - Uses `synthesisrealtime.h` (`WorldSynthesizer`), with a worker thread for analysis and a callback thread for synthesis.
 - Latency estimate ~ `chunk_ms + synth backlog + I/O`. Device I/O time uses PortAudio time info when available.
 - Recording: toggled via `i`/`o`; files saved as `record_in.wav` / `record_out.wav` on exit.
+
+Faster Tips (for lower latency / higher stability)
+- Prefer larger `buffer` (e.g., 128) and moderate `chunk_ms` (60–100) to reduce underruns; for lower latency, try `buffer=64` and `chunk_ms=40–60` and ensure RTF ≥ 1.0.
+- Move to native CoreAudio (AudioUnit) and Apple Accelerate FFT (vDSP) for lower overhead; avoid dynamic allocations in audio callback.
+- Pre-allocate working buffers, reuse FFT plans, and pin CPU frequency (disable App Nap).
+- Consider simplifying analysis (longer frame_period, smaller fft_size) or multi-threading across frames.
+
+Recommended Reading
+- WORLD overview/site: https://www.isc.meiji.ac.jp/~mmorise/world/index.html
+- Real-time vocoder speed comparison: https://speakerdeck.com/vrstudiolab/fftraiburariwodui-xiang-tositashi-shi-jian-vocodernosu-du-bi-jiao-number-asj2021a
+- Engineering tips (Japanese): https://note.com/reality_eng/n/nb9cf59fd9825
+- Apple Accelerate in-place real FFT: https://developer.apple.com/documentation/accelerate/in-place-functions-for-1d-real-fft
