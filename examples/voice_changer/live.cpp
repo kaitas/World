@@ -45,9 +45,9 @@ struct AppState {
   int fft_size = 0;             // Determined from fs and options
   WorldSynthesizer synth{};
 
-  // Parameters (live adjustable)
-  std::atomic<double> pitch_ratio{1.0};     // F0 multiplier
-  std::atomic<double> formant_ratio{1.0};   // Spectral warp ratio
+  // Parameters (live adjustable) — default to male->female preset
+  std::atomic<double> pitch_ratio{1.35};     // F0 multiplier (default ~+5–6 semitones)
+  std::atomic<double> formant_ratio{1.15};   // Spectral warp ratio (default +15%)
 
   // Worker coordination
   std::deque<float> input_fifo; // mic input (mono float)
@@ -73,7 +73,7 @@ struct AppState {
   std::thread stats;
   std::thread ui;
   // Compare/record
-  std::atomic<bool> bypass{false};
+  std::atomic<bool> bypass{true}; // start in bypass ON by default
   std::atomic<bool> rec_in{false};
   std::atomic<bool> rec_out{false};
   std::vector<double> rec_in_buf;
@@ -86,6 +86,7 @@ struct AppState {
   std::atomic<uint64_t> dropped_chunks{0};
   std::atomic<uint64_t> over_cap_events{0};
   std::chrono::steady_clock::time_point start_time{std::chrono::steady_clock::now()};
+  std::atomic<bool> auto_tune{false};
   std::mutex agg_mtx;
   double agg_sum_rtf{0.0};
   double agg_sum_latency{0.0};
@@ -361,6 +362,26 @@ static void stats_worker(AppState* app) {
       app->agg_max_backlog = std::max(app->agg_max_backlog, backlog_ms);
       app->agg_n += 1;
     }
+
+    // Simple auto tuning (toggle with 'a')
+    if (app->auto_tune.load(std::memory_order_relaxed)) {
+      // Aim: keep RTF >= 1.1 and latency bounded; nudge chunk_ms and cap
+      if (rtf < 1.05 && app->chunk_ms_cfg < 400) {
+        app->chunk_ms_cfg += 10;
+        std::printf("[auto] increase chunk_ms -> %d\n", app->chunk_ms_cfg);
+      } else if (rtf > 1.30 && est_latency_ms > 200.0 && app->chunk_ms_cfg > 40) {
+        app->chunk_ms_cfg -= 10;
+        std::printf("[auto] decrease chunk_ms -> %d\n", app->chunk_ms_cfg);
+      }
+      int cap = app->latency_cap_ms.load();
+      if (backlog_ms > cap * 0.9 && cap < 10000) {
+        cap += 100; app->latency_cap_ms.store(cap);
+        std::printf("[auto] increase cap_ms -> %d\n", cap);
+      } else if (backlog_ms < cap * 0.5 && cap > 300) {
+        cap -= 100; app->latency_cap_ms.store(cap);
+        std::printf("[auto] decrease cap_ms -> %d\n", cap);
+      }
+    }
   }
 }
 
@@ -381,7 +402,7 @@ static void set_stdin_raw(bool enable) {
 
 static void ui_worker(AppState* app) {
   set_stdin_raw(true);
-  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  n/m:chunk_ms -/+  g/h:cap -/+  b:bypass  i:rec_in  o:rec_out  r:reset\n");
+  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  n/m:chunk_ms -/+  g/h:cap -/+  a:auto  b:bypass  i:rec_in  o:rec_out  r:reset\n");
   while (app->running.load()) {
     fd_set rfds; FD_ZERO(&rfds); FD_SET(STDIN_FILENO, &rfds);
     struct timeval tv {1, 0};
@@ -398,6 +419,7 @@ static void ui_worker(AppState* app) {
         else if (ch == 'm') { int ms = std::min(400, app->chunk_ms_cfg + 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
         else if (ch == 'g') { int cap = std::max(100, app->latency_cap_ms.load() - 100); app->latency_cap_ms.store(cap); std::printf("[cap_ms] %d\n", cap); }
         else if (ch == 'h') { int cap = std::min(10000, app->latency_cap_ms.load() + 100); app->latency_cap_ms.store(cap); std::printf("[cap_ms] %d\n", cap); }
+        else if (ch == 'a') { bool v=!app->auto_tune.load(); app->auto_tune.store(v); std::printf("[auto] %s\n", v?"ON":"OFF"); }
         else if (ch == 'b') { bool v=!app->bypass.load(); app->bypass.store(v); std::printf("[bypass] %s\n", v?"ON":"OFF"); }
         else if (ch == 'i') { bool v=!app->rec_in.load(); app->rec_in.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_in_mtx); app->rec_in_buf.reserve(app->fs * 120); } std::printf("[rec_in] %s\n", v?"ON":"OFF"); }
         else if (ch == 'o') { bool v=!app->rec_out.load(); app->rec_out.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_out_mtx); app->rec_out_buf.reserve(app->fs * 120); } std::printf("[rec_out] %s\n", v?"ON":"OFF"); }

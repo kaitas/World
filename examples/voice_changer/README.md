@@ -16,7 +16,7 @@ Run
 - `./build/example_bin/voice_changer_live [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
 - Example: `./build/example_bin/voice_changer_live 1.35 1.15 48000 64 60 400`
 - Device selection: on start, pick input/output device numbers (Enter = defaults)
-- Hotkeys: `q` quit, `z/x` pitch -/+, `c/v` formant -/+, `n/m` chunk_ms -/+, `g/h` cap_ms -/+, `b` bypass, `i` record-in, `o` record-out, `r` reset
+- Hotkeys: `q` quit, `z/x` pitch -/+, `c/v` formant -/+, `n/m` chunk_ms -/+, `g/h` cap_ms -/+, `a` auto-tune, `b` bypass, `i` record-in, `o` record-out, `r` reset
 - Stats: prints `RTF` (real-time factor) and latency estimate each second
 
 Notes
@@ -25,6 +25,7 @@ Notes
 - Latency estimate ~ `chunk_ms + synth backlog + I/O`. Device I/O time uses PortAudio time info when available.
 - Recording: toggled via `i`/`o`; files saved as `record_in.wav` / `record_out.wav` on exit.
 - Latency cap and exit report: set cap via `g/h` or arg. On quit (`q`), a session summary is printed (avg RTF/latency/backlog, max values, drops) with a short verdict and suggestions.
+- Defaults: starts in `bypass=ON`, and uses a male→female preset (`pitch≈1.35`, `formant≈1.15`).
 
 Faster Tips (for lower latency / higher stability)
 - Prefer larger `buffer` (e.g., 128) and moderate `chunk_ms` (60–100) to reduce underruns; for lower latency, try `buffer=64` and `chunk_ms=40–60` and ensure RTF ≥ 1.0.

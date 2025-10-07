@@ -16,7 +16,7 @@
 - `./build/example_bin/voice_changer_live [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
 - 例（男性→女性寄せ）: `./build/example_bin/voice_changer_live 1.35 1.15 48000 64 60 400`
 - デバイス選択: 起動時に入力/出力デバイス番号を選択（Enterで既定）
-- ホットキー: `q` 終了, `z/x` ピッチ↓/↑, `c/v` フォルマント↓/↑, `n/m` chunk_ms↓/↑, `g/h` cap_ms↓/↑, `b` バイパス, `i` 入力録音, `o` 出力録音, `r` リセット
+- ホットキー: `q` 終了, `z/x` ピッチ↓/↑, `c/v` フォルマント↓/↑, `n/m` chunk_ms↓/↑, `g/h` cap_ms↓/↑, `a` オート調整, `b` バイパス, `i` 入力録音, `o` 出力録音, `r` リセット
 - 表示: 1秒ごとに `RTF` と推定レイテンシ（chunk, 合成待ち, I/O, 入力キュー, chunk 処理時間）
 
 チューニングの目安
@@ -30,6 +30,7 @@
 - 内部で `synthesisrealtime.h` の `WorldSynthesizer` を使用し、解析用ワーカースレッドと合成コールバックで動作します。
 - 録音: `i`/`o` でON/OFF。終了時に `record_in.wav` / `record_out.wav` を保存します。
 - 遅延上限と終了時レポート: cap を `g/h` または引数で設定。`q` 終了時に平均RTF/遅延/バックログ、最大値、ドロップ回数などをまとめて表示し、簡単な評価と改善提案を出力します。
+- 既定値: 起動時は `bypass=ON`、男性→女性向けのプリセット（`pitch≈1.35`, `formant≈1.15`）。
 
 もっと高速にしたい人へ（TIPS）
 - まずは `buffer` を 128、`chunk_ms` を 60–100 に上げてドロップを抑制。低遅延を狙う場合は `buffer=64`、`chunk_ms=40–60` で RTF≥1.0 を維持。
