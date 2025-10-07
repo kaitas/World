@@ -19,6 +19,7 @@
 #include <sys/select.h>
 
 #include <portaudio.h>
+#include "audioio.h"
 
 #include "world/cheaptrick.h"
 #include "world/d4c.h"
@@ -71,6 +72,14 @@ struct AppState {
   int chunk_samples_cfg = 0;
   std::thread stats;
   std::thread ui;
+  // Compare/record
+  std::atomic<bool> bypass{false};
+  std::atomic<bool> rec_in{false};
+  std::atomic<bool> rec_out{false};
+  std::vector<double> rec_in_buf;
+  std::vector<double> rec_out_buf;
+  std::mutex rec_in_mtx;
+  std::mutex rec_out_mtx;
 };
 
 static void free_chunk(Chunk& c) {
@@ -162,12 +171,23 @@ static int pa_callback(const void* input, void* output,
     std::lock_guard<std::mutex> lk(app->mtx);
     app->input_fifo.insert(app->input_fifo.end(), in, in + frameCount);
     app->input_fifo_samples.store(app->input_fifo.size());
+    if (app->rec_in.load(std::memory_order_relaxed)) {
+      std::lock_guard<std::mutex> rl(app->rec_in_mtx);
+      app->rec_in_buf.reserve(app->rec_in_buf.size() + frameCount);
+      for (unsigned long i = 0; i < frameCount; ++i)
+        app->rec_in_buf.push_back(static_cast<double>(in[i]));
+    }
   }
   app->cv.notify_one();
 
   float* out = reinterpret_cast<float*>(output);
   unsigned long produced = 0;
   while (produced < frameCount) {
+    if (app->bypass.load(std::memory_order_relaxed)) {
+      const float* in = reinterpret_cast<const float*>(input);
+      for (; produced < frameCount; ++produced) out[produced] = in ? in[produced] : 0.0f;
+      break;
+    }
     if (Synthesis2(&app->synth) == 0) {
       // No data: output silence for remaining frames
       for (; produced < frameCount; ++produced) out[produced] = 0.0f;
@@ -176,6 +196,12 @@ static int pa_callback(const void* input, void* output,
     const int n = app->frames_per_buffer;
     const int to_copy = static_cast<int>(std::min<unsigned long>(n, frameCount - produced));
     for (int i = 0; i < to_copy; ++i) out[produced + i] = static_cast<float>(app->synth.buffer[i]);
+    if (app->rec_out.load(std::memory_order_relaxed)) {
+      std::lock_guard<std::mutex> rl(app->rec_out_mtx);
+      app->rec_out_buf.reserve(app->rec_out_buf.size() + to_copy);
+      for (int i = 0; i < to_copy; ++i)
+        app->rec_out_buf.push_back(static_cast<double>(app->synth.buffer[i]));
+    }
     produced += to_copy;
 
     // Try to free consumed chunks (based on synth.current_pointer2)
@@ -310,7 +336,7 @@ static void set_stdin_raw(bool enable) {
 
 static void ui_worker(AppState* app) {
   set_stdin_raw(true);
-  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  r:reset\n");
+  std::printf("[keys] q:quit  z/x:pitch -/+  c/v:formant -/+  n/m:chunk_ms -/+  b:bypass  i:rec_in  o:rec_out  r:reset\n");
   while (app->running.load()) {
     fd_set rfds; FD_ZERO(&rfds); FD_SET(STDIN_FILENO, &rfds);
     struct timeval tv {1, 0};
@@ -323,6 +349,11 @@ static void ui_worker(AppState* app) {
         else if (ch == 'x') { double p=app->pitch_ratio.load(); p = std::min(3.0, p + 0.02); app->pitch_ratio.store(p); std::printf("[pitch] %.2f\n", p); }
         else if (ch == 'c') { double f=app->formant_ratio.load(); f = std::max(0.6, f - 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
         else if (ch == 'v') { double f=app->formant_ratio.load(); f = std::min(1.6, f + 0.02); app->formant_ratio.store(f); std::printf("[formant] %.2f\n", f); }
+        else if (ch == 'n') { int ms = std::max(20, app->chunk_ms_cfg - 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
+        else if (ch == 'm') { int ms = std::min(200, app->chunk_ms_cfg + 10); app->chunk_ms_cfg = ms; std::printf("[chunk_ms] %d\n", ms); }
+        else if (ch == 'b') { bool v=!app->bypass.load(); app->bypass.store(v); std::printf("[bypass] %s\n", v?"ON":"OFF"); }
+        else if (ch == 'i') { bool v=!app->rec_in.load(); app->rec_in.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_in_mtx); app->rec_in_buf.reserve(app->fs * 120); } std::printf("[rec_in] %s\n", v?"ON":"OFF"); }
+        else if (ch == 'o') { bool v=!app->rec_out.load(); app->rec_out.store(v); if (v) { std::lock_guard<std::mutex> lk(app->rec_out_mtx); app->rec_out_buf.reserve(app->fs * 120); } std::printf("[rec_out] %s\n", v?"ON":"OFF"); }
         else if (ch == 'r') { app->pitch_ratio.store(1.0); app->formant_ratio.store(1.0); std::printf("[reset] pitch=1.00 formant=1.00\n"); }
         std::fflush(stdout);
       }
@@ -363,6 +394,23 @@ int main(int argc, char** argv) {
   if (outParams.device == paNoDevice) { std::fprintf(stderr, "No default output device.\n"); return 1; }
   outParams.channelCount = 1; outParams.sampleFormat = paFloat32; outParams.suggestedLatency = Pa_GetDeviceInfo(outParams.device)->defaultLowOutputLatency; outParams.hostApiSpecificStreamInfo = nullptr;
 
+  // Device selection UI (numeric)
+  int numDevs = Pa_GetDeviceCount();
+  if (numDevs > 0) {
+    std::printf("Available devices:\n");
+    for (int i = 0; i < numDevs; ++i) {
+      const PaDeviceInfo* di = Pa_GetDeviceInfo(i);
+      const PaHostApiInfo* hi = Pa_GetHostApiInfo(di->hostApi);
+      std::printf("  %2d: %s (%s) [in=%d out=%d]%s%s\n", i, di->name, hi->name, di->maxInputChannels, di->maxOutputChannels,
+        (i == Pa_GetDefaultInputDevice() ? " *in" : ""), (i == Pa_GetDefaultOutputDevice() ? " *out" : ""));
+    }
+    std::printf("Select input device index (Enter=default %d): ", Pa_GetDefaultInputDevice()); std::fflush(stdout);
+    char buf[32]; if (fgets(buf, sizeof(buf), stdin)) { int sel=-1; if (sscanf(buf, "%d", &sel)==1 && sel>=0 && sel<numDevs) inParams.device = sel; }
+    std::printf("Select output device index (Enter=default %d): ", Pa_GetDefaultOutputDevice()); std::fflush(stdout);
+    if (fgets(buf, sizeof(buf), stdin)) { int sel=-1; if (sscanf(buf, "%d", &sel)==1 && sel>=0 && sel<numDevs) outParams.device = sel; }
+    std::printf("Using in=%d out=%d\n", inParams.device, outParams.device);
+  }
+
   err = Pa_OpenStream(&stream, &inParams, &outParams, app.fs, app.frames_per_buffer, paNoFlag, pa_callback, &app);
   if (err != paNoError) { std::fprintf(stderr, "Pa_OpenStream error: %s\n", Pa_GetErrorText(err)); Pa_Terminate(); return 1; }
 
@@ -398,6 +446,18 @@ int main(int argc, char** argv) {
       free_chunk(app.pending_chunks.front().data);
       app.pending_chunks.pop_front();
     }
+  }
+
+  // Write recordings if enabled
+  if (!app.rec_in_buf.empty()) {
+    std::vector<double>& v = app.rec_in_buf;
+    wavwrite(v.data(), static_cast<int>(v.size()), app.fs, 16, "record_in.wav");
+    std::printf("Saved record_in.wav (%zu samples)\n", v.size());
+  }
+  if (!app.rec_out_buf.empty()) {
+    std::vector<double>& v = app.rec_out_buf;
+    wavwrite(v.data(), static_cast<int>(v.size()), app.fs, 16, "record_out.wav");
+    std::printf("Saved record_out.wav (%zu samples)\n", v.size());
   }
 
   DestroySynthesizer(&app.synth);
