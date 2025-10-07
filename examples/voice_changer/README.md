@@ -13,8 +13,9 @@ Build
   - Target appears as `build/example_bin/voice_changer_live` if PortAudio is found.
 
 Run
-- `./build/example_bin/voice_changer_live [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
-- Example: `./build/example_bin/voice_changer_live 1.35 1.15 48000 64 60 400`
+- DIO build: `./build/example_bin/voice_changer_live_dio [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
+- Harvest build: `./build/example_bin/voice_changer_live_harvest [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
+- Example (male→female, stable): `./build/example_bin/voice_changer_live_dio 1.35 1.15 48000 128 80 400`
 - Device selection: on start, pick input/output device numbers (Enter = defaults)
 - Hotkeys: `q` quit, `z/x` pitch -/+, `c/v` formant -/+, `n/m` chunk_ms -/+, `g/h` cap_ms -/+, `a` auto-tune, `b` bypass, `i` record-in, `o` record-out, `r` reset
 - Stats: prints `RTF` (real-time factor) and latency estimate each second

@@ -13,8 +13,9 @@
   - PortAudio が見つかれば `build/example_bin/voice_changer_live` が生成されます。
 
 実行
-- `./build/example_bin/voice_changer_live [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
-- 例（男性→女性寄せ）: `./build/example_bin/voice_changer_live 1.35 1.15 48000 64 60 400`
+- DIO 版: `./build/example_bin/voice_changer_live_dio [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
+- Harvest 版: `./build/example_bin/voice_changer_live_harvest [pitch=1.0] [formant=1.0] [fs=48000] [buffer=64] [chunk_ms=60] [cap_ms=300]`
+- 例（男性→女性寄せ・安定重視）: `./build/example_bin/voice_changer_live_dio 1.35 1.15 48000 128 80 400`
 - デバイス選択: 起動時に入力/出力デバイス番号を選択（Enterで既定）
 - ホットキー: `q` 終了, `z/x` ピッチ↓/↑, `c/v` フォルマント↓/↑, `n/m` chunk_ms↓/↑, `g/h` cap_ms↓/↑, `a` オート調整, `b` バイパス, `i` 入力録音, `o` 出力録音, `r` リセット
 - 表示: 1秒ごとに `RTF` と推定レイテンシ（chunk, 合成待ち, I/O, 入力キュー, chunk 処理時間）
